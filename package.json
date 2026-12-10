@@ -25,7 +25,7 @@
   },
   "dependencies": {
     "playwright": "1.65.2",
-    "xstate": "5.33.4"
+    "xstate": "5.33.5"
   },
   "devDependencies": {
     "@types/node": "26.6.11",
