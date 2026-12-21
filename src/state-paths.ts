@@ -1,6 +1,6 @@
 /** Bounded XState path planning, independent of the browser/native execution adapter. */
-import type { AnyMachineSnapshot, AnyStateMachine } from 'xstate';
-import { getAdjacencyMap, getShortestPaths, getSimplePaths } from 'xstate/graph';
+import { initialTransition, type AnyMachineSnapshot, type AnyStateMachine } from 'xstate';
+import { getAdjacencyMap, serializeSnapshot, type AdjacencyMap, type SerializedSnapshot } from 'xstate/graph';
 
 export type StatePathEvent = { type: string; [key: string]: unknown };
 export type StatePathStep = { event: StatePathEvent; state: string };
@@ -26,9 +26,8 @@ export type StatePathOptions = {
 };
 
 type Snapshot = { value: unknown; context?: unknown };
-type GraphStep = { event: StatePathEvent; state: Snapshot };
-type GraphPath = { state: Snapshot; steps: readonly GraphStep[] };
-type Vertex = { state: Snapshot; transitions: Record<string, GraphStep> };
+type Edge = { step: StatePathStep; target: SerializedSnapshot; firstVisit: boolean };
+type Graph = Map<SerializedSnapshot, Edge[]>;
 
 function stableJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
@@ -61,17 +60,75 @@ function eventName(event: StatePathEvent): string {
   return Object.keys(payload).length === 0 ? type : `${type} ${stableJson(payload)}`;
 }
 
-function stripped(path: GraphPath): GraphStep[] {
-  return path.steps.filter((step) => step.event.type !== 'xstate.init');
+// The first edge reaching each vertex in breadth-first order selects its
+// shortest prefix. Keep one edge per transition, including parallel events.
+function indexGraph(
+  adjacency: AdjacencyMap<AnyMachineSnapshot, StatePathEvent>,
+  start: SerializedSnapshot,
+) {
+  const graph: Graph = new Map();
+  const states = new Set<string>();
+  const transitions = new Set<string>();
+  const queue = new Set([start]);
+  for (const key of queue) {
+    const vertex = adjacency[key];
+    if (!vertex) throw new Error(`Missing state-path vertex ${key}`);
+    const from = nameState(vertex.state);
+    states.add(from);
+    const edges: Edge[] = [];
+    for (const { event, state } of Object.values(vertex.transitions)) {
+      const target = serializeSnapshot(state);
+      const step = { event, state: nameState(state) };
+      edges.push({ step, target, firstVisit: !queue.has(target) });
+      queue.add(target);
+      transitions.add(`${from} --${eventName(event)}--> ${step.state}`);
+    }
+    graph.set(key, edges);
+  }
+  return { graph, states, transitions };
 }
 
-function pathKey(path: readonly GraphStep[]): string {
-  return stableJson(path.map((step) => step.event));
-}
+function maximalPaths(graph: Graph, start: SerializedSnapshot, tier: StatePathTier, id: string, maxPaths: number) {
+  const paths: StatePathStep[][] = [];
+  const steps: StatePathStep[] = [];
+  const active = new Set([start]);
+  const stack = [{ key: start, shortest: true, next: 0, extended: false }];
 
-function isPrefix(shorter: readonly GraphStep[], longer: readonly GraphStep[]): boolean {
-  return shorter.length < longer.length && shorter.every((step, index) =>
-    stableJson(step.event) === stableJson(longer[index]!.event));
+  function emit() {
+    if (paths.length === maxPaths) {
+      throw new Error(`State-path model ${id}: at least ${maxPaths + 1} paths exceed maxPaths=${maxPaths}`);
+    }
+    paths.push([...steps]);
+  }
+
+  // Every shortest prefix must cover every outgoing edge, even a cycle.
+  // Other prefixes are full-tier only and can extend to unvisited states.
+  while (stack.length) {
+    const frame = stack[stack.length - 1]!;
+    const edge = graph.get(frame.key)![frame.next++];
+    if (!edge) {
+      if (!frame.extended) emit();
+      active.delete(frame.key);
+      stack.pop();
+      steps.pop();
+      continue;
+    }
+    const shortest = frame.shortest && edge.firstVisit;
+    const simple = tier === 'full' && !active.has(edge.target);
+    if (!frame.shortest && !simple) continue;
+    frame.extended = true;
+    steps.push(edge.step);
+    if (shortest || simple) {
+      active.add(edge.target);
+      stack.push({ key: edge.target, shortest, next: 0, extended: false });
+    } else {
+      emit();
+      steps.pop();
+    }
+  }
+  return paths.map((path) => ({ path, key: stableJson(path.map((step) => step.event)) }))
+    .sort((left, right) => left.key.localeCompare(right.key))
+    .map(({ path }) => path);
 }
 
 /**
@@ -99,48 +156,17 @@ export function generateStatePaths(spec: StatePathOptions): StatePathPlan {
     limit: Math.min(10_000, Math.max(100, maxPaths * 20)),
   };
 
-  const shortest = new Map<string, GraphStep[]>();
-  let initialState: string | undefined;
-  for (const path of getShortestPaths(spec.model, options) as unknown as GraphPath[]) {
-    const steps = stripped(path);
-    shortest.set(JSON.stringify(path.state), steps);
-    if (steps.length === 0) initialState = nameState(path.state);
-  }
-  if (!initialState) throw new Error(`State-path model ${spec.id} has no initial state`);
-
-  const adjacency = getAdjacencyMap(spec.model, options) as unknown as Record<string, Vertex>;
-  const candidates: GraphStep[][] = [...shortest.values()];
-  const states = new Set<string>([initialState]);
-  const transitions = new Set<string>();
-  for (const vertex of Object.values(adjacency)) {
-    const from = nameState(vertex.state);
-    states.add(from);
-    const prefix = shortest.get(JSON.stringify(vertex.state));
-    if (!prefix) throw new Error(`No shortest path reaches ${from}`);
-    for (const step of Object.values(vertex.transitions)) {
-      const to = nameState(step.state);
-      states.add(to);
-      transitions.add(`${from} --${eventName(step.event)}--> ${to}`);
-      candidates.push([...prefix, step]);
-    }
-  }
-  if (tier === 'full') {
-    for (const path of getSimplePaths(spec.model, options) as unknown as GraphPath[]) {
-      candidates.push(stripped(path));
-    }
-  }
-  const unique = new Map(candidates.map((path) => [pathKey(path), path]));
-  const paths = [...unique.values()]
-    .filter((path) => ![...unique.values()].some((other) => isPrefix(path, other)))
-    .sort((left, right) => pathKey(left).localeCompare(pathKey(right)));
-  if (paths.length > maxPaths) {
-    throw new Error(`State-path model ${spec.id}: ${paths.length} paths exceed maxPaths=${maxPaths}`);
-  }
+  const [fromState] = initialTransition(spec.model);
+  const initialState = nameState(fromState);
+  const start = serializeSnapshot(fromState);
+  const adjacency = getAdjacencyMap(spec.model, { ...options, fromState });
+  const { graph, states, transitions } = indexGraph(adjacency, start);
+  const paths = maximalPaths(graph, start, tier, spec.id, maxPaths);
   const traversed = new Set<string>();
   for (const path of paths) {
     let from = initialState;
     for (const step of path) {
-      const to = nameState(step.state);
+      const to = step.state;
       traversed.add(`${from} --${eventName(step.event)}--> ${to}`);
       from = to;
     }
@@ -153,12 +179,12 @@ export function generateStatePaths(spec: StatePathOptions): StatePathPlan {
     paths: paths.map((path, index) => ({
       id: `${spec.id}-path-${String(index + 1).padStart(2, '0')}`,
       name: path.map((step) => eventName(step.event)).join(' > ') || 'initial',
-      steps: path.map((step) => ({ event: step.event, state: nameState(step.state) })),
+      steps: path.map((step) => ({ ...step })),
     })),
     coverage: {
       states: [...states].sort(),
       transitions: [...transitions].sort(),
-      reachableVertices: Object.keys(adjacency).length,
+      reachableVertices: graph.size,
       generatedPaths: paths.length,
       tier,
     },

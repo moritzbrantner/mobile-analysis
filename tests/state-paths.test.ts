@@ -80,3 +80,58 @@ test('enforces a bounded full tier and represents an initial-only machine', () =
   assert.throws(() => generateStatePaths({ id: '', model: dialog, events: [] }), /id must be non-empty/);
   assert.throws(() => generateStatePaths({ id: 'd', model: dialog, events: ['OPEN', 'OPEN'] }), /Duplicate modeled events/);
 });
+
+function branchingModel(depth: number) {
+  const states = Object.fromEntries(Array.from({ length: depth + 1 }, (_, index) => {
+    const next = `s${index + 1}`;
+    return [`s${index}`, index === depth ? {} : { on: { A: next, B: next } }];
+  }));
+  return createMachine({ id: 'choices', initial: 's0', states });
+}
+
+test('full planning stops at the first excess maximal path, even with few vertices', () => {
+  const spec = { id: 'choices', model: branchingModel(6), events: ['A', 'B'], maxPaths: 8 };
+  assert.equal(generateStatePaths(spec).paths.length, 7);
+  assert.throws(() => generateStatePaths({ ...spec, tier: 'full' }), /at least 9 paths exceed maxPaths=8/);
+});
+
+test('full planning extends alternative prefixes without extending a repeated vertex', () => {
+  const model = createMachine({
+    initial: 'ready',
+    states: {
+      ready: { on: { OPEN: 'dialog', RESTORE: 'dialog' } },
+      dialog: { on: { CLOSE: 'ready', SAVE: 'done' } },
+      done: {},
+    },
+  });
+  const spec = { id: 'dialog', model, events: ['RESTORE', 'OPEN', 'SAVE', 'CLOSE'], maxPaths: 3 };
+  assert.deepEqual(generateStatePaths(spec).paths.map((path) => path.name),
+    ['OPEN > CLOSE', 'OPEN > SAVE', 'RESTORE']);
+  assert.deepEqual(generateStatePaths({ ...spec, tier: 'full' }).paths.map((path) => path.name),
+    ['OPEN > CLOSE', 'OPEN > SAVE', 'RESTORE > SAVE']);
+});
+
+test('both tiers count a deep chain of guarded context updates as one path', () => {
+  const count = 500;
+  const model = createMachine({
+    initial: 'ready',
+    context: { index: 0 },
+    states: {
+      ready: {
+        on: {
+          NEXT: {
+            guard: ({ context }) => context.index < count,
+            actions: assign({ index: ({ context }) => context.index + 1 }),
+          },
+        },
+      },
+    },
+  });
+  for (const tier of ['pr', 'full'] as const) {
+    const plan = generateStatePaths({ id: 'chain', model, events: ['NEXT'], tier, maxPaths: 25 });
+    assert.equal(plan.coverage.reachableVertices, count + 1);
+    assert.equal(plan.paths.length, 1);
+    assert.equal(plan.paths[0]?.steps.length, count);
+    assert.equal(plan.paths[0]?.steps.at(-1)?.state, 'ready {"index":500}');
+  }
+});

@@ -81,6 +81,17 @@ guarded/context-dependent transitions, event payloads and self-loops. The defaul
 `pr` tier reaches every modeled state and edge with bounded paths; the optional
 `full` tier also generates simple paths. Both fail when `maxPaths` is exceeded.
 
+The planner keeps only paths that are not prefixes of longer journeys. It chooses
+one shortest route to each state, covers every outgoing action on that route,
+and in `full` also follows alternative routes without revisiting a state on the
+same path. Context values distinguish states. Add actions to `events` to extend
+either tier, including distinct payloads for the same action.
+
+The default limit is 40 paths for `pr` and 200 for `full`, with a maximum of
+400. Planning stops at the first excess path, so the error reports a lower
+bound. XState's separate graph traversal limit still applies while discovering
+reachable states and transitions.
+
 ```ts
 import { createMachine } from 'xstate';
 import { generateStatePaths } from 'mobile-analysis/state-paths';
