@@ -24,11 +24,9 @@
     "node": ">=22"
   },
   "dependencies": {
-    "playwright": "1.66.1",
-    "xstate": "5.33.5"
-  },
-  "devDependencies": {
     "@types/node": "26.6.12",
-    "typescript": "7.1.2"
+    "playwright": "1.66.1",
+    "typescript": "7.1.2",
+    "xstate": "5.33.5"
   }
 }
